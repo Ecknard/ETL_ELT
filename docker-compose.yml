@@ -1,0 +1,204 @@
+# =============================================================================
+# docker-compose.yml
+# =============================================================================
+# Adapté du docker-compose.yaml OFFICIEL d'Apache Airflow 3.2.2
+# (https://airflow.apache.org/docs/apache-airflow/3.2.2/howto/docker-compose/index.html),
+# simplifié pour un usage local/pédagogique :
+#
+#   - CeleryExecutor -> LocalExecutor : on supprime Redis, le worker Celery
+#     et Flower. LocalExecutor exécute les tâches directement sur la
+#     machine qui fait tourner le scheduler. C'est suffisant et bien plus
+#     simple à comprendre tant qu'on ne distribue pas l'exécution sur
+#     plusieurs machines.
+#   - "image: apache/airflow:..." -> "build: ." : on construit notre
+#     propre image (voir Dockerfile) qui contient pandas/requests/tenacity.
+#   - Ajout du service "etl" : permet de lancer le pipeline complet SANS
+#     Airflow, juste avec Docker Compose (objectif 5 du cahier des
+#     charges). Pratique pour tester rapidement le pipeline pendant qu'on
+#     apprend encore Airflow.
+#
+# SERVICES AIRFLOW (architecture Airflow 3.x) :
+#   - postgres            : base de métadonnées d'Airflow (PAS le data
+#                            warehouse DVF, qui reste en SQLite — voir
+#                            data/dw_dvf.db).
+#   - airflow-init         : tâche unique qui prépare la base et crée
+#                            l'utilisateur admin, puis s'arrête.
+#   - airflow-apiserver     : sert l'interface web (http://localhost:8080)
+#                            et l'API REST.
+#   - airflow-scheduler     : surveille les DAGs et déclenche les tâches.
+#   - airflow-dag-processor : parse les fichiers du dossier dags/ (séparé
+#                            du scheduler depuis Airflow 3, pour la
+#                            sécurité et la scalabilité).
+#   - airflow-triggerer     : gère les tâches "differable" (attentes
+#                            asynchrones). On le garde car l'UI Airflow
+#                            en dépend pour certains indicateurs de santé.
+# =============================================================================
+
+x-airflow-common: &airflow-common
+  build: .
+  environment: &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: 'http://airflow-apiserver:8080/execution/'
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW__API_AUTH__JWT_SECRET:-changeme_jwt_secret_dev_only}
+    AIRFLOW__API_AUTH__JWT_ISSUER: ${AIRFLOW__API_AUTH__JWT_ISSUER:-airflow}
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: 'true'
+    # ---- Variables propres à NOTRE pipeline ETL (lues par etl/config.py) ----
+    ETL_HOME: /opt/airflow
+    ETL_DATA_DIR: /opt/airflow/data
+    ETL_OUTPUT_DIR: /opt/airflow/output
+    ETL_DB_PATH: /opt/airflow/data/dw_dvf.db
+    DVF_YEARS: ${DVF_YEARS:-2022,2023}
+    DVF_DEPTS: ${DVF_DEPTS:-75}
+    DVF_MODE: ${DVF_MODE:-full}
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./etl:/opt/airflow/etl
+    - ./data:/opt/airflow/data
+    - ./output:/opt/airflow/output
+    - ./logs:/opt/airflow/logs
+    - ./plugins:/opt/airflow/plugins
+    - ./config:/opt/airflow/config
+  user: "${AIRFLOW_UID:-50000}:0"
+  depends_on: &airflow-common-depends-on
+    postgres:
+      condition: service_healthy
+
+services:
+  # ---------------------------------------------------------------------
+  # Base de métadonnées d'Airflow (DAGs, runs, tâches, utilisateurs...).
+  # Ce N'EST PAS la base de données métier du pipeline (dw_dvf.db reste
+  # en SQLite, sur le volume ./data — voir etl/config.py).
+  # ---------------------------------------------------------------------
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres-db-volume:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 10s
+      retries: 5
+      start_period: 5s
+    restart: always
+
+  airflow-apiserver:
+    <<: *airflow-common
+    command: api-server
+    ports:
+      - "8081:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type SchedulerJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    command: dag-processor
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type DagProcessorJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-triggerer:
+    <<: *airflow-common
+    command: triggerer
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type TriggererJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  # ---------------------------------------------------------------------
+  # Tâche d'initialisation : migre la base de métadonnées Airflow et crée
+  # l'utilisateur admin (airflow / airflow par défaut). Elle s'exécute
+  # une fois puis s'arrête — c'est normal de la voir "Exited (0)".
+  # ---------------------------------------------------------------------
+  airflow-init:
+    <<: *airflow-common
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        mkdir -v -p /opt/airflow/{logs,dags,plugins,config,data,output}
+        chown -R "${AIRFLOW_UID:-50000}:0" /opt/airflow/
+        exec /entrypoint airflow version
+    environment:
+      <<: *airflow-common-env
+      _AIRFLOW_DB_MIGRATE: 'true'
+      _AIRFLOW_WWW_USER_CREATE: 'true'
+      _AIRFLOW_WWW_USER_USERNAME: ${_AIRFLOW_WWW_USER_USERNAME:-airflow}
+      _AIRFLOW_WWW_USER_PASSWORD: ${_AIRFLOW_WWW_USER_PASSWORD:-airflow}
+    user: "0:0"
+
+  # ---------------------------------------------------------------------
+  # Service "etl" : exécute 05_pipeline.py directement, SANS Airflow.
+  # Usage :
+  #   docker compose run --rm etl python etl/05_pipeline.py --mode full --year 2022 2023 --dept 75
+  # Le "--rm" supprime le conteneur une fois l'exécution terminée (sinon
+  # il resterait en mémoire, inutilement, comme un conteneur "Exited").
+  # Profil "tools" : ce service ne démarre JAMAIS avec un simple
+  # "docker compose up" — uniquement via "docker compose run etl ...".
+  # ---------------------------------------------------------------------
+  etl:
+    build: .
+    profiles: ["tools"]
+    environment:
+      ETL_HOME: /opt/airflow
+      ETL_DATA_DIR: /opt/airflow/data
+      ETL_OUTPUT_DIR: /opt/airflow/output
+      ETL_DB_PATH: /opt/airflow/data/dw_dvf.db
+      DVF_YEARS: ${DVF_YEARS:-2022,2023}
+      DVF_DEPTS: ${DVF_DEPTS:-75}
+      DVF_MODE: ${DVF_MODE:-full}
+    volumes:
+      - ./etl:/opt/airflow/etl
+      - ./data:/opt/airflow/data
+      - ./output:/opt/airflow/output
+    working_dir: /opt/airflow
+    entrypoint: ["python"]
+    command: ["etl/05_pipeline.py"]
+
+volumes:
+  postgres-db-volume:

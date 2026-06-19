@@ -1,0 +1,26 @@
+# Secrets / config locale
+.env
+
+# Données et sorties générées par le pipeline (volumineuses, régénérables)
+data/raw/*.csv
+data/raw/*.csv.gz
+data/logs/*.log
+data/*.db
+data/*.db-shm
+data/*.db-wal
+output/*.csv
+output/*.json
+output/reports/*.txt
+output/reports/*.html
+
+# Logs et artefacts générés par Airflow lui-même
+logs/*
+!logs/.gitkeep
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Docker / OS
+.DS_Store
